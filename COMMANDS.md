@@ -3,6 +3,46 @@
 Type these in PuTTY or `pio device monitor` (115200 baud).
 Keys act immediately; only the `a` command needs Enter.
 
+## Run the motors with the tuner app (GUI)
+
+The easiest way to move the real motors: a window with sliders, live plot and STOP button.
+
+**First time only**: install the Python packages:
+
+```bash
+pip install pyserial
+```
+
+(`tkinter` comes with Python; on Ubuntu, if it is missing: `sudo apt install python3-tk`.)
+
+**Every time**:
+
+1. Plug the Nucleo board in over USB and power the motors.
+2. Upload the firmware (only needed after changing the code):
+   ```bash
+   cd ~/Desktop/MOtors/motors5_move_isaac
+   pio run -e nucleo_l432kc -t upload
+   ```
+3. Close PuTTY / `pio device monitor`. Only one program can use the serial port at a time.
+4. Start the tuner:
+   ```bash
+   cd ~/Desktop/MOtors/motors5_move_isaac
+   python3 tools/tuner.py
+   ```
+   If the board is on a different port: `python3 tools/tuner.py /dev/ttyACM1`.
+5. In the window:
+   - Click **Connect** (the port is `/dev/ttyACM0` by default).
+   - Pick a joint (**J1–J5**).
+   - Click **Enable**. The joint holds where it is.
+   - Drag **POS** to move. Adjust **VEL / ACC / KP / KD / TRQ** live. **Smooth** is a gentle preset.
+   - **STOP** button, **Esc** or **Space** = de-energise all motors immediately.
+6. Optional:
+   - **Zero here**: set the selected joint's current position as 0°.
+   - **Save values to code**: write the current VEL/ACC/KP/KD/TRQ into `IMPEDANCE[]` in `src/main.cpp`.
+   - **Upload to board**: stop the motors, build and flash, then reconnect.
+
+A joint will not enable if it is `connected=false` in `MOTORS[]`, has never been zeroed, or is outside its limits.
+
 ## Stop (safety)
 
 | Key | What it does |
