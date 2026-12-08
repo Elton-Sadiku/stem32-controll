@@ -80,6 +80,12 @@ Isaac Sim (real_link.py)  --UDP-->  tuner.py  --serial-->  Nucleo  --CAN-->  mot
 | **Sim -> Real** | the sim arm's joint targets go to the real motors. In the tuner: **Enable** the joints and tick **Follow Isaac Sim** |
 | **Real -> Sim** | the sim arm follows the real motors (digital twin). Press **Play** in Isaac. Untick Follow in the tuner |
 
+**Egg script.** The Meshari scene starts its egg-grabbing arm (`touch_egg.py`) on Play. That would fight the link
+for the same joints, so `real_link.py` **blocks it by default** (button **"Egg script: BLOCKED"**; a running grab is
+stopped). Click it to **allow** the egg script again: it starts on the next Play. In Sim -> Real the real arm then
+does the grab too (slowly, at the tuner's VEL / ACC).
+To also keep the scene from opening the real camera on Play, start Isaac with `MESHARI2ARM_DETECTION=0` in front of the command.
+
 **Safety**
 - Only joints that are **enabled** in the tuner move, and every goal is kept inside the joint's limits (±90°).
 - The real motors move at their own VEL / ACC (tuner sliders), even if the sim jumps. Start with the **Smooth preset**.

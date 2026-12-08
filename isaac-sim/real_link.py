@@ -45,6 +45,12 @@ FROM_TUNER = 5556        # real angles  <- tuner
 SEND_PERIOD_S = 0.05     # 20 Hz
 STALE_S = 1.0            # real data older than this = tuner not running
 
+# The Meshari scene starts its egg-grabbing arm (touch_egg.py) on Play. It would fight this link for the
+# same joints, so it is blocked by default (button "Egg script" in the window). Only builtins are used:
+# Mesharimovmentarm is not changed.
+BLOCK_EGG_SCRIPT = True
+EGG_KEY = "_meshari_touch_egg"
+
 ATTR_TARGET = "drive:angular:physics:targetPosition"   # degrees
 ATTR_STATE = "state:angular:physics:position"          # degrees (if PhysX writes joint state)
 
@@ -61,6 +67,7 @@ class RealLink:
         self.real_t = 0.0
         self.last_send = 0.0
         self.last_find = 0.0
+        self.block_egg = BLOCK_EGG_SCRIPT
         self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -109,11 +116,42 @@ class RealLink:
         if prim is not None:
             UsdPhysics.DriveAPI(prim, "angular").CreateTargetPositionAttr().Set(float(deg))
 
+    # ------------------------------------------------------------- egg script
+    @staticmethod
+    def _blocker_stop():
+        pass
+
+    def enforce_egg_block(self):
+        """touch_egg.py / meshari2arm_brain.py start the arm only while builtins._meshari_touch_egg is None:
+        a placeholder there keeps them from starting; a running arm is stopped first."""
+        run = getattr(builtins, EGG_KEY, None)
+        ours = isinstance(run, dict) and run.get("real_link_block")
+        if self.block_egg and not ours:
+            if run is not None:
+                try:
+                    run["stop"]()
+                except Exception as e:
+                    log(f"could not stop the egg script: {e}")
+                log("egg script stopped (blocked while the real link is on)")
+            setattr(builtins, EGG_KEY, {"stop": self._blocker_stop, "real_link_block": True})
+        elif not self.block_egg and ours:
+            setattr(builtins, EGG_KEY, None)
+
+    def toggle_egg(self):
+        self.block_egg = not self.block_egg
+        self.enforce_egg_block()
+        self.btn_egg.text = self.egg_text()
+        log("egg script " + ("BLOCKED" if self.block_egg else "allowed (starts on the next Play)"))
+
+    def egg_text(self):
+        return "Egg script: BLOCKED" if self.block_egg else "Egg script: allowed"
+
     # ------------------------------------------------------------- loop
     def on_update(self, _e):
         try:
             self.receive()
             now = time.time()
+            self.enforce_egg_block()
             if len(self.prims) < len(JOINT_MAP) and now - self.last_find > 2.0:
                 self.last_find = now                    # scene opened later / changed: look again
                 self.find_joints(quiet=True)
@@ -153,7 +191,7 @@ class RealLink:
 
     # ------------------------------------------------------------- UI
     def _build_window(self):
-        self.win = ui.Window("Meshari <-> Real", width=430, height=300)
+        self.win = ui.Window("Meshari <-> Real", width=430, height=330)
         self.rows = {}
         with self.win.frame:
             with ui.VStack(spacing=4):
@@ -162,6 +200,8 @@ class RealLink:
                     for key, text in (("off", "Off"), ("sim2real", "Sim -> Real"), ("real2sim", "Real -> Sim")):
                         self.btn[key] = ui.Button(text, clicked_fn=lambda k=key: self.set_mode(k))
                     ui.Button("Find joints", clicked_fn=self.find_joints, width=80)
+                self.btn_egg = ui.Button(self.egg_text(), height=24, clicked_fn=self.toggle_egg,
+                                         tooltip="BLOCKED: Play does not start the egg-grabbing arm (touch_egg.py)")
                 self.lbl_mode = ui.Label("mode: Off", height=20)
                 self.lbl_link = ui.Label("tuner: -", height=20)
                 with ui.HStack(height=20):
@@ -198,6 +238,8 @@ class RealLink:
 
     def close(self):
         self.sub = None
+        if getattr(builtins, EGG_KEY, None) and getattr(builtins, EGG_KEY).get("real_link_block"):
+            setattr(builtins, EGG_KEY, None)
         self.tx.close()
         self.rx.close()
         if self.win:
