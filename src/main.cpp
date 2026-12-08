@@ -1,6 +1,6 @@
 // =============================================================================
 //  motors5_move  --  find IDs + slow, limited position control for 5 joints
-//  Motors: 2 x RS03, 1 x RS02, 2 x RS00.  Board: Nucleo-L432KC.  115200 baud.
+//  Motors: 2 x RS03, 1 x RS02, 2 x RS00.  Board: Nucleo-L432KC.  500000 baud.
 // =============================================================================
 //  !!! THIS PROGRAM ENERGISES THE MOTORS. Keep the arm clear and keep a hand
 //  !!! on the motor power supply switch (that is your real emergency stop).
@@ -46,6 +46,8 @@
 #include "robstride_protocol.h"
 #include "slider.h"
 #include "impedance.h"
+#include "bridge.h"
+#include "twin.h"
 #include "can_bus.h"
 
 // =============================================================================
@@ -70,12 +72,17 @@ struct MotorConfig {
 
 MotorConfig MOTORS[NUM_MOTORS] = {
   //  name      model  motor_id   connected  zero_offset   min_deg  max_deg
-  { "Joint1",   RS03,  SET_ID_1,  false,      3.126493f,   -90.0f,  90.0f },
-  { "Joint2",   RS03,  SET_ID_2,  true,      -3.193989f,   -90.0f,  90.0f },
-  { "Joint3",   RS02,  SET_ID_3,  true,       0.113708f,   -90.0f,  90.0f },
-  { "Joint4",   RS00,  SET_ID_4,  true,       0.009779f,   -90.0f,  90.0f },
-  { "Joint5",   RS00,  SET_ID_5,  true,       1.543400f,   -90.0f,  90.0f },
+  { "Joint1",   RS03,  SET_ID_1,  true,      -3.102715f,   -90.0f,  90.0f },
+  { "Joint2",   RS03,  SET_ID_2,  true,      -3.142982f,   -90.0f,  90.0f },
+  { "Joint3",   RS02,  SET_ID_3,  true,      -0.077275f,   -90.0f,  90.0f },
+  { "Joint4",   RS00,  SET_ID_4,  true,       0.015532f,   -90.0f,  90.0f },
+  { "Joint5",   RS00,  SET_ID_5,  true,       1.752025f,   -90.0f,  90.0f },
 };
+
+// rosbridge 1.py sends SIM joint angles (Meshari Right_Blade ... Right_Forearm = ids 1..5).
+// real = SIM_SIGN * sim. -1 where the real joint turns the other way than in Isaac
+// (same as SIGN in isaac-sim/real_link.py).
+static const float SIM_SIGN[NUM_MOTORS] = { +1.0f, -1.0f, +1.0f, -1.0f, +1.0f };
 
 // =============================================================================
 //  IMPEDANCE PARAMETERS PER JOINT  --  change everything here, then re-flash
@@ -104,7 +111,7 @@ struct JointImpedance {
 JointImpedance IMPEDANCE[NUM_MOTORS] = {
   //            ---------------- start ----------------    -------------- max (cap) ---------------
   //             VEL     ACC     KP      KD      TRQ        VEL     ACC      KP       KD      TRQ
-  /* J1 RS03 */ { 20.00f,  40.00f,  30.00f,   1.50f,   0.00f,     60.00f,  400.00f,  200.00f,  10.00f,  15.00f },
+  /* J1 RS03 */ { 34.00f,  193.00f,  65.00f,   3.60f,   3.05f,     60.00f,  400.00f,  200.00f,  10.00f,  15.00f },
   /* J2 RS03 */ { 50.00f,  268.00f,  83.00f,   4.50f,   0.00f,     60.00f,  400.00f,  200.00f,  10.00f,  15.00f },
   /* J3 RS02 */ { 48.00f,  138.00f,  23.50f,   1.30f,   0.00f,     60.00f,  400.00f,  100.00f,   4.00f,   5.00f },
   /* J4 RS00 */ { 48.00f,  138.00f,  23.00f,   1.30f,   0.00f,     60.00f,  400.00f,   60.00f,   3.00f,   4.00f },
@@ -126,7 +133,7 @@ static const float MAX_TRACK_ERR_DEG   = 20.0f;
 
 static const uint8_t    HOST_ID             = 0xFD;
 static const uint32_t   CAN_BITRATE         = 1000000;
-static const uint32_t   SERIAL_BAUD         = 115200;
+static const uint32_t   SERIAL_BAUD         = 500000;  // = rosbridge 1.py SERIAL_BAUD
 static const uint32_t   REQUEST_SPACING_MS  = 2;     // 5 motors -> ~100 Hz each
 static const uint32_t   FEEDBACK_TIMEOUT_MS = 100;
 static const uint32_t   PRINT_PERIOD_MS     = 150;   // fast enough to see the sliders move
@@ -151,7 +158,14 @@ struct MotorState {
   float      target;        // rad, relative to zero (current command)
   float      tvel;          // rad/s, speed of the command (smooth profile)
   uint32_t   last_cmd_ms;
+  float      goal_vel;      // rad/s, speed of a streamed goal ("a2 25.0 12.5"); 0 = a fixed goal
+  uint32_t   goal_ms;       // when the streamed goal arrived
 };
+
+// Streamed goals (Isaac Sim follow): between two messages the goal keeps moving at the sent
+// speed, so the profile never brakes to a stop on every message (that stop-go was the shaking).
+// After STREAM_HOLD_MS without a message the goal stops moving (the joint holds).
+static const uint32_t STREAM_HOLD_MS = 100;
 
 static MotorState state[NUM_MOTORS];
 static float      compiled_offsets[NUM_MOTORS];
@@ -218,6 +232,14 @@ static void printPrefix(int i) {
 // =============================================================================
 //  ENABLE / STOP
 // =============================================================================
+// rosbridge stream state (see handleSerial / onBridgePacket)
+static bool     bridge_mode    = false;   // valid packets arriving: text keys are ignored
+static bool     twin_usb     = false;   // 'W' (rosbridge): also send the R2 lines on the ST-Link USB; 'w' off
+static bool     bridge_blocked = false;   // after a STOP: no auto-enable until the stream pauses
+static uint32_t bridge_last_ms = 0;
+static uint32_t bridge_pkts    = 0;
+static uint32_t bridge_warn_ms[NUM_MOTORS];
+
 static void stopAll(const __FlashStringHelper* reason) {
   for (int i = 0; i < NUM_MOTORS; ++i) {
     if (!MOTORS[i].connected) continue;
@@ -226,26 +248,32 @@ static void stopAll(const __FlashStringHelper* reason) {
     can_send(f);
     state[i].enabled = false;
   }
+  bridge_blocked = true;                       // rosbridge may not re-enable until its stream pauses
   Serial.print(F("[STOP] motors de-energised: ")); Serial.println(reason);
 }
 
-static void enableAll() {
-  int n = 0;
-  for (int i = 0; i < NUM_MOTORS; ++i) {
-    if (!MOTORS[i].connected || !state[i].online) continue;
-    if (state[i].fb.fault_bits) { printPrefix(i); Serial.println(F("fault - NOT enabled")); continue; }
+// Enable one joint: holds where it is. Same checks for the 'e' key and the rosbridge stream.
+static bool enableJoint(int i, bool verbose) {
+    if (!MOTORS[i].connected || !state[i].online) return false;
+    if (state[i].fb.fault_bits) {
+      if (verbose) { printPrefix(i); Serial.println(F("fault - NOT enabled")); }
+      return false;
+    }
     if (MOTORS[i].zero_offset == 0.0f) {
-      printPrefix(i); Serial.println(F("never zeroed - NOT enabled (select it and press k)"));
-      continue;
+      if (verbose) { printPrefix(i); Serial.println(F("never zeroed - NOT enabled (select it and press k)")); }
+      return false;
     }
     float zp = zeroedPos(i);
     if (zp < MOTORS[i].min_deg * DEG || zp > MOTORS[i].max_deg * DEG) {
-      printPrefix(i); Serial.print(F("at ")); Serial.print(zp / DEG, 1);
-      Serial.println(F(" deg = outside its limits - NOT enabled (move it by hand or re-zero)"));
-      continue;
+      if (verbose) {
+        printPrefix(i); Serial.print(F("at ")); Serial.print(zp / DEG, 1);
+        Serial.println(F(" deg = outside its limits - NOT enabled (move it by hand or re-zero)"));
+      }
+      return false;
     }
     state[i].target = state[i].goal = zp;
     state[i].tvel = 0.0f;
+    state[i].goal_vel = 0.0f;
     state[i].last_cmd_ms = millis();
     CanFrame f;
     rs_build_param_write_u8(HOST_ID, MOTORS[i].motor_id, RS_PARAM_RUN_MODE, 0, f);
@@ -256,8 +284,13 @@ static void enableAll() {
     state[i].enabled_at_ms = millis();
     printPrefix(i); Serial.print(F("ENABLED, holding at "));
     Serial.print(state[i].target / DEG, 2); Serial.println(F(" deg"));
-    ++n;
-  }
+    return true;
+}
+
+static void enableAll() {
+  int n = 0;
+  for (int i = 0; i < NUM_MOTORS; ++i)
+    if (enableJoint(i, true)) ++n;
   if (!n) Serial.println(F("[enable] no online motor"));
 }
 
@@ -357,7 +390,13 @@ static void controlStep(uint32_t now) {
     s.last_cmd_ms = now;
     const ImpParams& ip = imp[i];
     // Smooth profile: speed up at ACC, cruise at VEL, slow down at ACC to stop on the goal.
-    imp_profile_step(s.target, s.tvel, s.goal, ip.vel_deg_s * DEG, ip.acc_deg_s2 * DEG, dt);
+    float goal = s.goal;
+    if (s.goal_vel != 0.0f) {                      // streamed goal: keep it moving between messages
+      uint32_t age = now - s.goal_ms;
+      if (age > STREAM_HOLD_MS) age = STREAM_HOLD_MS;
+      goal = clampGoal(i, s.goal + s.goal_vel * (age / 1000.0f));
+    }
+    imp_profile_step(s.target, s.tvel, goal, ip.vel_deg_s * DEG, ip.acc_deg_s2 * DEG, dt);
     float lim_t = clampGoal(i, s.target);          // never command past the joint limits
     if (lim_t != s.target) { s.target = lim_t; s.tvel = 0.0f; }
     float v_ref = s.tvel;                          // rad/s, 0 when holding
@@ -602,6 +641,7 @@ static void setGoal(int i, float rad, bool quiet = false) {
   if (!state[i].enabled) { printPrefix(i); Serial.println(F("not enabled (press e)")); return; }
   float g = clampGoal(i, rad);
   state[i].goal = g;
+  state[i].goal_vel = 0.0f;
   if (quiet) return;                         // mouse: the slider shows it
   if (g != rad) { printPrefix(i); Serial.println(F("goal clamped to joint limit")); }
   printPrefix(i); Serial.print(F("goal -> ")); Serial.print(g / DEG, 1); Serial.println(F(" deg"));
@@ -684,12 +724,20 @@ static void runLine() {
   char* end;
   float deg = strtod(p + 1, &end);
   if (end == p + 1) { Serial.println(F("usage: a1 30 ... a5 -15")); return; }
-  setGoal(m, deg * DEG);
+  char* end2;
+  float vel = strtod(end, &end2);                // optional speed [deg/s]: streamed goal (quiet)
+  if (end2 == end) { setGoal(m, deg * DEG); return; }
+  if (!state[m].enabled) return;
+  float vmax = imp[m].vel_deg_s;
+  if (vel > vmax) vel = vmax;
+  if (vel < -vmax) vel = -vmax;
+  state[m].goal = clampGoal(m, deg * DEG);
+  state[m].goal_vel = vel * DEG;
+  state[m].goal_ms = millis();
 }
 
-static void handleSerial() {
-  while (Serial.available() > 0) {
-    char c = (char)Serial.read();
+static void handleKey(char c) {
+  do {                                         // (continue = done with this key)
     if (c == 'x' || c == 'X') {
       line_mode = false; esc_reset(esc); drag_joint = -1;
       stopAll(F("key x")); continue;
@@ -764,6 +812,8 @@ static void handleSerial() {
         printTable(); break;
       }
       case 'p': case 'P': printTable(); break;
+      case 'W': twin_usb = true;  break;                     // quiet: rosbridge asks for R2 lines
+      case 'w': twin_usb = false; break;
       case 'm': case 'M': stream_on = !stream_on;
                 Serial.println(stream_on ? F("[status ON]") : F("[status PAUSED]")); break;
       case 'v': case 'V': setDashboard(!dashboard);
@@ -771,6 +821,78 @@ static void handleSerial() {
       case 'h': case 'H': case '?': printHelp(); break;
       default: break;
     }
+  } while (0);
+}
+
+// ---------------------------------------------------------------- rosbridge
+static int motorById(uint8_t id) {
+  for (int i = 0; i < NUM_MOTORS; ++i)
+    if (MOTORS[i].connected && MOTORS[i].motor_id == id) return i;
+  return -1;
+}
+
+static void onBridgePacket(const BridgePkt& k, uint32_t now) {
+  int i = motorById(k.id);
+  if (i < 0) return;                           // other arm, wrists, fingers: not on this board
+  if (!bridge_mode) {
+    bridge_mode = true;
+    Serial.println(F("[bridge] rosbridge stream detected - keys are ignored until it stops"));
+  }
+  bridge_last_ms = now;
+  ++bridge_pkts;
+  if (!state[i].enabled) {
+    if (bridge_blocked) return;
+    bool verbose = now - bridge_warn_ms[i] > 2000;
+    if (!enableJoint(i, verbose)) { if (verbose) bridge_warn_ms[i] = now; return; }
+  }
+  const ImpCaps& c = caps[i];
+  imp[i].kp   = imp_clampf(k.kp, 0.0f, c.kp_max);
+  imp[i].kd   = imp_clampf(k.kd, 0.0f, c.kd_max);
+  imp[i].t_ff = imp_clampf(k.torque, -c.t_max, c.t_max);
+  float vmax = imp[i].vel_deg_s * DEG;
+  state[i].goal     = clampGoal(i, SIM_SIGN[i] * k.pos);
+  state[i].goal_vel = imp_clampf(SIM_SIGN[i] * k.vel, -vmax, vmax);
+  state[i].goal_ms  = now;
+}
+
+// Keys wait TEXT_DELAY_MS: if a binary byte follows (a rosbridge packet starting mid-stream),
+// they are dropped - so float bytes can never act as 'z', 'e', '0' ... keys.
+static const uint32_t TEXT_DELAY_MS     = 3;
+static const uint32_t BRIDGE_TIMEOUT_MS = 500;
+static BridgeParser   bridge_rx;
+static char           pend_c[64];
+static uint32_t       pend_t[64];
+static int            pend_n = 0;
+static uint32_t       text_quiet_until = 0;
+
+static void handleSerial() {
+  uint32_t now = millis();
+  while (Serial.available() > 0) {
+    uint8_t c = (uint8_t)Serial.read();
+    BridgePkt k;
+    if (bridge_rx.feed(c, k)) { pend_n = 0; onBridgePacket(k, now); continue; }
+    if (bridge_mode) continue;
+    if (bridge_binary_byte(c)) { pend_n = 0; text_quiet_until = now + 20; continue; }
+    if ((int32_t)(now - text_quiet_until) < 0) continue;
+    if (pend_n < 64) { pend_c[pend_n] = (char)c; pend_t[pend_n] = now; ++pend_n; }
+  }
+  int done = 0;
+  while (done < pend_n && now - pend_t[done] >= TEXT_DELAY_MS) handleKey(pend_c[done++]);
+  if (done) {
+    for (int j = done; j < pend_n; ++j) { pend_c[j - done] = pend_c[j]; pend_t[j - done] = pend_t[j]; }
+    pend_n -= done;
+  }
+  if (bridge_mode && now - bridge_last_ms > BRIDGE_TIMEOUT_MS) {
+    bridge_mode = false;
+    bridge_blocked = false;
+    text_quiet_until = now + 50;
+    for (int i = 0; i < NUM_MOTORS; ++i) {      // hold where the command is now
+      state[i].goal = state[i].target;
+      state[i].goal_vel = 0.0f;
+    }
+    Serial.print(F("[bridge] stream stopped after ")); Serial.print(bridge_pkts);
+    Serial.println(F(" packets - joints hold, keys work again (x = STOP)"));
+    bridge_pkts = 0;
   }
 }
 
@@ -802,8 +924,42 @@ static void loadImpedance() {
 }
 
 // =============================================================================
+// Real -> sim: joint angles out of USART1 TX = D1 (PA9) to a USB-TTL adapter (see twin.h).
+static Uart TwinSerial(PA10, PA9);
+static uint32_t last_twin_ms = 0;
+
+static void sendTwin(uint32_t now) {
+  if (now - last_twin_ms < TWIN_PERIOD_MS) return;
+  last_twin_ms = now;
+  char line[TWIN_LINE_CAP]; size_t n = 0;
+  const size_t cap = sizeof(line) - 1;          // keep room for '\n'
+  line[n++] = 'R'; line[n++] = '2'; line[n] = 0;
+  twin_put_uint(line, cap, &n, now);
+  for (int i = 0; i < NUM_MOTORS; ++i) {
+    const MotorState& s = state[i];
+    const char* st = (!MOTORS[i].connected || !s.online) ? "NR"
+                   : s.fb.fault_bits ? "FLT" : s.enabled ? "EN" : "OFF";
+    bool d = s.have_data;
+    twin_put_str(line, cap, &n, st);
+    twin_put_deg(line, cap, &n, d ? zeroedPos(i) / DEG : 0.0f);
+    twin_put_deg(line, cap, &n, s.goal / DEG);
+    twin_put_deg(line, cap, &n, s.target / DEG);
+    twin_put_deg(line, cap, &n, d ? s.fb.vel / DEG : 0.0f);
+    twin_put_deg(line, cap, &n, d ? s.fb.torque : 0.0f);
+    twin_put_deg(line, cap, &n, d ? s.fb.temp_c : 0.0f);
+    twin_put_deg(line, cap, &n, imp[i].kp);
+    twin_put_deg(line, cap, &n, imp[i].kd);
+    twin_put_deg(line, cap, &n, imp[i].t_ff);
+  }
+  line[n++] = '\n';
+  if ((size_t)TwinSerial.availableForWrite() >= n) TwinSerial.write((const uint8_t*)line, n);  // never block the motors
+  if ((twin_usb || bridge_mode) && (size_t)Serial.availableForWrite() >= n)
+    Serial.write((const uint8_t*)line, n);                       // read by rosbridge -> joint monitor
+}
+
 void setup() {
   Serial.begin(SERIAL_BAUD);
+  TwinSerial.begin(TWIN_BAUD);
   uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 2000) {}
 
@@ -834,8 +990,9 @@ void loop() {
   serviceScan(now);
   controlStep(now);
   checkTimeouts(now);
+  sendTwin(now);
 
-  if (stream_on && now - last_print_ms >= PRINT_PERIOD_MS) {
+  if (stream_on && !twin_usb && !bridge_mode && now - last_print_ms >= PRINT_PERIOD_MS) {   // table off while rosbridge reads
     last_print_ms = now;
     printStatus();
   }

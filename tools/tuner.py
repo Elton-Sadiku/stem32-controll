@@ -37,7 +37,7 @@ except ImportError:
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)
 MAIN_CPP = os.path.join(PROJECT, "src", "main.cpp")
-BAUD = 115200
+BAUD = 500000                 # = SERIAL_BAUD in src/main.cpp (and rosbridge 1.py)
 NUM = 5
 SEND_PERIOD_S = 0.10          # while dragging: at most 10 commands per second
 HOLD_SYNC_S = 1.5             # after you touch a slider, the board does not overwrite it
@@ -47,8 +47,9 @@ PLOT_SECONDS = 15.0
 SIM_HOST = "127.0.0.1"
 SIM_IN_PORT = 5555            # sim joint targets arrive here
 SIM_OUT_PORT = 5556           # real joint angles go there
-SIM_CMD_PERIOD_S = 0.10       # at most 10 goal commands per second per joint
-SIM_DEADBAND_DEG = 0.3        # smaller changes are not sent
+SIM_CMD_PERIOD_S = 0.04       # at most 25 goal commands per second per joint
+SIM_DEADBAND_DEG = 0.05       # smaller changes are not sent
+SIM_DEADBAND_VEL = 1.0        # deg/s: a speed change this big is sent even if the angle did not move
 SIM_STALE_S = 0.5             # no sim data for this long = stop following (motors hold)
 
 # name, firmware word for "i" command, label, unit, resolution, fallback min/max
@@ -92,6 +93,10 @@ class Link:
 
     def open(self, port):
         self.ser = serial.Serial(port, BAUD, timeout=0.05)
+        try:
+            self.ser.write(b"w")          # stop the R2 data lines rosbridge may have switched on
+        except serial.SerialException:
+            pass
         self.alive = True
         threading.Thread(target=self._reader, daemon=True).start()
 
@@ -120,6 +125,15 @@ class Link:
         while self.alive:
             try:
                 data = self.ser.read(4096)
+            except serial.SerialException as e:
+                # "device reports readiness to read but returned no data": another program read the
+                # port at the same moment. Not a real disconnect - keep going. Only give up when the
+                # device itself is gone (unplugged / renamed).
+                if "returned no data" in str(e) and os.path.exists(self.ser.port):
+                    time.sleep(0.01)
+                    continue
+                self.q.put(("error", str(e)))
+                break
             except Exception as e:
                 self.q.put(("error", str(e)))
                 break
@@ -144,6 +158,7 @@ class SimLink:
         self.rx.setblocking(False)
         self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.q = {}              # joint -> sim target in real degrees
+        self.v = {}              # joint -> sim joint speed in real deg/s (if Isaac sends it)
         self.t = 0.0             # time of the last sim packet
         self.sent = {}           # joint -> (deg, time) of the last goal sent
 
@@ -156,16 +171,19 @@ class SimLink:
             try:
                 msg = json.loads(data.decode())
                 q = {int(k): float(v) for k, v in msg.get("q", {}).items()}
+                v = {int(k): float(x) for k, x in msg.get("v", {}).items()}
             except (ValueError, AttributeError, TypeError):
                 continue
             self.q.update(q)
+            self.v.update(v)
             self.t = now
 
     def fresh(self, now):
         return now - self.t < SIM_STALE_S
 
     def commands(self, joints, now):
-        """Goal commands ("a4 12.5\r") for enabled joints whose sim target moved."""
+        """Goal commands for enabled joints whose sim target moved: "a4 12.50 8.0\r" (angle + speed: the
+        board keeps the goal moving at that speed between messages = smooth) or "a4 12.5\r" (angle only)."""
         out = []
         if not self.fresh(now):
             return out
@@ -175,11 +193,19 @@ class SimLink:
                 self.sent.pop(j, None)
                 continue
             deg = max(js["lo"], min(js["hi"], deg))       # firmware limits: no "clamped" spam
+            vel = self.v.get(j)
+            if vel is not None and not (js["lo"] < deg < js["hi"]):
+                vel = 0.0                                  # at a limit: do not run into it
             last = self.sent.get(j)
-            if last and (abs(deg - last[0]) < SIM_DEADBAND_DEG or now - last[1] < SIM_CMD_PERIOD_S):
-                continue
-            self.sent[j] = (deg, now)
-            out.append(f"a{j} {deg:.1f}\r")
+            if last:
+                if now - last[1] < SIM_CMD_PERIOD_S:
+                    continue
+                moved = abs(deg - last[0]) >= SIM_DEADBAND_DEG
+                sped = vel is not None and abs(vel - last[2]) >= SIM_DEADBAND_VEL
+                if not (moved or sped):
+                    continue
+            self.sent[j] = (deg, now, vel if vel is not None else 0.0)
+            out.append(f"a{j} {deg:.2f} {vel:.1f}\r" if vel is not None else f"a{j} {deg:.1f}\r")
         return out
 
     def send_real(self, joints):

@@ -9,8 +9,9 @@ serial port to the Nucleo board (and its STOP button), so start the tuner first.
 
 Modes (buttons in the "Meshari <-> Real" window):
     Off           nothing is sent, only the real angles are shown
-    Sim -> Real   the sim arm's joint targets are sent to the real motors
-                  (also tick "Follow Isaac Sim" in the tuner and Enable the joints there)
+    Sim -> Real   the sim arm's joint targets are sent to the real motors - to the tuner
+                  (tick "Follow Isaac Sim" + Enable there) AND as JSN1 packets to
+                  "rosbridge 1.py" (UDP 5010); use one of the two, they share the board's port
     Real -> Sim   the sim arm follows the real motors (digital twin; press Play in Isaac)
 
 Start it:
@@ -22,27 +23,32 @@ or open it in Window > Script Editor and press Run (after the Meshari scene is o
 import asyncio
 import builtins
 import json
+import os
+import math
 import socket
+import struct
 import sys
 import time
 
 import omni.kit.app
 import omni.ui as ui
+import omni.timeline
 import omni.usd
-from pxr import UsdPhysics
+from pxr import Usd, UsdPhysics
 
 # ----------------------------------------------------------------- settings
 SIDE = "Right"
 # real joint number -> sim joint name (Meshari2arm_O6.usd: <SIDE>_<name>)
 JOINT_MAP = {1: "Blade", 2: "Shoulder", 3: "Biceps", 4: "Elbow", 5: "Forearm"}
 # sim_deg = SIGN * real_deg + OFFSET   (flip SIGN to -1 if a real joint turns the wrong way)
-SIGN = {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0, 5: 1.0}
+SIGN = {1: 1.0, 2: -1.0, 3: 1.0, 4: -1.0, 5: 1.0}
 OFFSET = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
 
 HOST = "127.0.0.1"
 TO_TUNER = 5555          # sim targets  -> tuner
 FROM_TUNER = 5556        # real angles  <- tuner
-SEND_PERIOD_S = 0.05     # 20 Hz
+TO_ROSBRIDGE = 5010      # sim joints   -> "rosbridge 1.py" (JSN1 packets, radians, sim frame)
+SEND_PERIOD_S = 0.02     # 50 Hz
 STALE_S = 1.0            # real data older than this = tuner not running
 
 # The Meshari scene starts its egg-grabbing arm (touch_egg.py) on Play. It would fight this link for the
@@ -51,7 +57,14 @@ STALE_S = 1.0            # real data older than this = tuner not running
 BLOCK_EGG_SCRIPT = True
 EGG_KEY = "_meshari_touch_egg"
 
+# Real -> Sim: the scene's own arm drives are weak (stiffness 30) - only the egg script made them strong.
+# The twin sets strong drives on the 5 linked joints (session layer only: the scene file is not changed).
+TWIN_STIFFNESS = 2000.0      # per degree
+TWIN_DAMPING = 100.0
+TWIN_MAX_FORCE = 1.0e6
+
 ATTR_TARGET = "drive:angular:physics:targetPosition"   # degrees
+ATTR_TARGET_VEL = "drive:angular:physics:targetVelocity"   # deg/s (the egg script's planned joint speed)
 ATTR_STATE = "state:angular:physics:position"          # degrees (if PhysX writes joint state)
 
 
@@ -68,6 +81,9 @@ class RealLink:
         self.last_send = 0.0
         self.last_find = 0.0
         self.block_egg = BLOCK_EGG_SCRIPT
+        self.twin_ready = False
+        self.last_q = {}
+        self.last_vel = {}
         self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -82,6 +98,7 @@ class RealLink:
     # ------------------------------------------------------------- scene
     def find_joints(self, quiet=False):
         self.prims = {}
+        self.twin_ready = False
         stage = omni.usd.get_context().get_stage()
         if stage is None:
             self.status("no stage open")
@@ -90,7 +107,6 @@ class RealLink:
         for p in stage.Traverse():
             if p.GetName() in want and p.IsA(UsdPhysics.RevoluteJoint):
                 self.prims[want[p.GetName()]] = p
-                UsdPhysics.DriveAPI.Apply(p, "angular")
         missing = [f"{SIDE}_{JOINT_MAP[j]}" for j in JOINT_MAP if j not in self.prims]
         if missing:
             self.status("missing in scene: " + ", ".join(missing))
@@ -111,10 +127,82 @@ class RealLink:
             v = a.Get() if a and a.IsValid() else None
         return None if v is None else float(v)
 
+    def sim_vel(self, j, deg, now):
+        """Joint speed [deg/s]: the planned speed if the scene's script sets one, else from the angle change."""
+        prim = self.prims.get(j)
+        a = prim.GetAttribute(ATTR_TARGET_VEL) if prim is not None else None
+        v = a.Get() if a and a.IsValid() else None
+        last = self.last_q.get(j)
+        self.last_q[j] = (deg, now)
+        if v is not None and (v != 0.0 or (last and abs(deg - last[0]) < 1e-3)):
+            return float(v)
+        if last and now - last[1] > 1e-3:
+            return (deg - last[0]) / (now - last[1])
+        return None
+
+    def send_jsn1(self, now):
+        """Same joints for rosbridge 1.py: b"JSN1" + count + (name_len, name, float32 pos rad, float32 vel rad/s).
+        Sim frame - the board applies its own sign per joint (SIM_SIGN in src/main.cpp)."""
+        recs = []
+        for j, n in JOINT_MAP.items():
+            s = self.sim_deg(j)
+            if s is None:
+                continue
+            sv = self.last_vel.get(j, 0.0)
+            name = f"{SIDE}_{n}".encode()
+            recs.append(struct.pack("<B", len(name)) + name +
+                        struct.pack("<ff", math.radians(s), math.radians(sv)))
+        if recs:
+            pkt = b"JSN1" + struct.pack("<B", len(recs)) + b"".join(recs)
+            try:
+                self.tx.sendto(pkt, (HOST, TO_ROSBRIDGE))
+            except OSError:
+                pass
+
+    def _session(self):
+        stage = omni.usd.get_context().get_stage()
+        return Usd.EditContext(stage, stage.GetSessionLayer())
+
     def set_sim_deg(self, j, deg):
         prim = self.prims.get(j)
         if prim is not None:
-            UsdPhysics.DriveAPI(prim, "angular").CreateTargetPositionAttr().Set(float(deg))
+            with self._session():
+                UsdPhysics.DriveAPI(prim, "angular").CreateTargetPositionAttr().Set(float(deg))
+
+    def release_twin(self):
+        """Leaving Real -> Sim: session-layer opinions would hide every later target (egg script, Property
+        panel). Copy them to the normal edit layer - the arm stays where the real arm is - and drop them."""
+        stage = omni.usd.get_context().get_stage()
+        if stage is None:
+            return
+        session = stage.GetSessionLayer()
+        names = (ATTR_TARGET, "drive:angular:physics:stiffness", "drive:angular:physics:damping",
+                 "drive:angular:physics:maxForce")
+        n = 0
+        for prim in self.prims.values():
+            spec = session.GetPrimAtPath(prim.GetPath())
+            if spec is None:
+                continue
+            for name in names:
+                prop = spec.properties.get(name)
+                if prop is None:
+                    continue
+                value = prim.GetAttribute(name).Get()     # what the session layer shows now
+                spec.RemoveProperty(prop)
+                if value is not None:
+                    prim.GetAttribute(name).Set(value)    # same value, normal layer (egg script can change it)
+                n += 1
+        if n:
+            log(f"Real -> Sim overrides handed back ({n} values) - other scripts can move the arm again")
+
+    def strong_drives(self):
+        with self._session():
+            for prim in self.prims.values():
+                d = UsdPhysics.DriveAPI.Apply(prim, "angular")
+                d.CreateStiffnessAttr().Set(TWIN_STIFFNESS)
+                d.CreateDampingAttr().Set(TWIN_DAMPING)
+                d.CreateMaxForceAttr().Set(TWIN_MAX_FORCE)
+        log(f"strong drives on {len(self.prims)} joints (stiffness {TWIN_STIFFNESS:g})")
 
     # ------------------------------------------------------------- egg script
     @staticmethod
@@ -160,13 +248,22 @@ class RealLink:
             self.last_send = now
             fresh = now - self.real_t < STALE_S
             if self.mode == "sim2real":
-                q = {}
+                q, v = {}, {}
                 for j in JOINT_MAP:
                     s = self.sim_deg(j)
-                    if s is not None:
-                        q[str(j)] = (s - OFFSET[j]) / SIGN[j]
-                self.tx.sendto(json.dumps({"q": q, "t": now}).encode(), (HOST, TO_TUNER))
+                    if s is None:
+                        continue
+                    q[str(j)] = (s - OFFSET[j]) / SIGN[j]
+                    sv = self.sim_vel(j, s, now)
+                    if sv is not None:
+                        v[str(j)] = sv / SIGN[j]
+                        self.last_vel[j] = sv
+                self.tx.sendto(json.dumps({"q": q, "v": v, "t": now}).encode(), (HOST, TO_TUNER))
+                self.send_jsn1(now)
             elif self.mode == "real2sim" and fresh:
+                if not self.twin_ready and self.prims:
+                    self.strong_drives()
+                    self.twin_ready = True
                 for j in JOINT_MAP:
                     r = self.real.get(j, {}).get("p")
                     if r is not None:
@@ -185,9 +282,18 @@ class RealLink:
                 msg = json.loads(data.decode())
             except ValueError:
                 continue
-            for k, v in msg.get("real", {}).items():
-                self.real[int(k)] = v
-            self.real_t = time.time()
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("mode") in ("off", "sim2real", "real2sim"):     # remote: tools/link_mode.py
+                self.set_mode(msg["mode"])
+            if msg.get("play") is not None:
+                tl = omni.timeline.get_timeline_interface()
+                tl.play() if msg["play"] else tl.stop()
+                log("Play" if msg["play"] else "Stop")
+            if "real" in msg:
+                for k, v in msg["real"].items():
+                    self.real[int(k)] = v
+                self.real_t = time.time()
 
     # ------------------------------------------------------------- UI
     def _build_window(self):
@@ -214,7 +320,10 @@ class RealLink:
                 self.lbl_status = ui.Label("", height=20, word_wrap=True)
 
     def set_mode(self, key):
+        if self.mode == "real2sim" and key != "real2sim":
+            self.release_twin()
         self.mode = key
+        self.twin_ready = False
         names = {"off": "Off", "sim2real": "Sim -> Real", "real2sim": "Real -> Sim"}
         hint = {"off": "",
                 "sim2real": "  (tuner: tick Follow Isaac Sim + Enable)",
@@ -238,6 +347,10 @@ class RealLink:
 
     def close(self):
         self.sub = None
+        try:
+            self.release_twin()
+        except Exception as e:
+            log(f"could not hand back the overrides: {e}")
         if getattr(builtins, EGG_KEY, None) and getattr(builtins, EGG_KEY).get("real_link_block"):
             setattr(builtins, EGG_KEY, None)
         self.tx.close()
@@ -255,6 +368,24 @@ if old is not None:
     except Exception:
         pass
 builtins._meshari_real_link = RealLink()
+
+# optional start mode:  real_link.py <scene.usd> --mode sim2real [--play]
+for i, a in enumerate(sys.argv):
+    if a == "--mode" and i + 1 < len(sys.argv) and sys.argv[i + 1] in ("off", "sim2real", "real2sim"):
+        builtins._meshari_real_link.set_mode(sys.argv[i + 1])
+
+if "--play" in sys.argv:
+    async def _play():
+        link = builtins._meshari_real_link
+        for _ in range(6000):                 # wait until the scene is open and the arm joints are found
+            await omni.kit.app.get_app().next_update_async()
+            if len(link.prims) >= len(JOINT_MAP):
+                break
+        for _ in range(300):                  # let the other scene scripts (egg, hand) finish starting
+            await omni.kit.app.get_app().next_update_async()
+        omni.timeline.get_timeline_interface().play()
+        log("Play")
+    asyncio.ensure_future(_play())
 
 if len(sys.argv) > 1 and sys.argv[1].endswith((".usd", ".usda", ".usdc")):
     async def _open(path):

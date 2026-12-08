@@ -34,11 +34,12 @@ def sim_sends(q):
 t0 = time.time()
 assert link.commands(J, t0) == [], "no sim data -> no commands"
 
+# angle only (older Isaac script): "aN deg"
 sim_sends({"1": 10, "2": 20.04, "4": 150, "5": -5})
 link.receive(t0)
 assert link.commands(J, t0) == ["a2 20.0\r", "a4 90.0\r"], "only enabled joints, clamped to limits"
 
-sim_sends({"2": 20.2})
+sim_sends({"2": 20.03})
 link.receive(t0 + 0.2)
 assert link.commands(J, t0 + 0.2) == [], "change below deadband is not sent"
 
@@ -47,9 +48,20 @@ link.receive(t0 + 0.25)
 assert link.commands(J, t0 + 0.25) == ["a2 25.0\r"]
 
 sim_sends({"2": 30})
-link.receive(t0 + 0.28)
-assert link.commands(J, t0 + 0.28) == [], "rate limit"
-assert link.commands(J, t0 + 0.36) == ["a2 30.0\r"]
+link.receive(t0 + 0.27)
+assert link.commands(J, t0 + 0.27) == [], "rate limit"
+assert link.commands(J, t0 + 0.30) == ["a2 30.0\r"]
+
+# angle + speed: "aN deg speed"
+tx.sendto(json.dumps({"q": {"2": 31, "4": 90}, "v": {"2": 12.34, "4": 20}}).encode(), ("127.0.0.1", IN))
+time.sleep(0.02)
+link.receive(t0 + 0.4)
+c = link.commands(J, t0 + 0.4)
+assert c == ["a2 31.00 12.3\r"], c   # J4 sits at its limit and was already sent there: nothing new
+tx.sendto(json.dumps({"q": {"2": 31.01}, "v": {"2": 0.0}}).encode(), ("127.0.0.1", IN))
+time.sleep(0.02)
+link.receive(t0 + 0.45)
+assert link.commands(J, t0 + 0.45) == ["a2 31.01 0.0\r"], "speed change is sent even without angle change"
 assert link.commands(J, t0 + 2.0) == [], "sim silent -> stop following"
 
 link.send_real(J)
