@@ -11,11 +11,16 @@ serial commands you type in PuTTY: i4 kp 10, i4 v 8 ...).
 Close PuTTY / pio device monitor first: only one program can use the port.
 
 Keys in this window:  Esc or Space = STOP (all motors off),  1..5 = select joint
+
+Isaac Sim link: isaac-sim/real_link.py (inside Isaac) sends the sim arm's joint angles here over UDP;
+tick "Follow Isaac Sim" and the enabled joints follow them. The real angles are always sent back.
 """
 import os
 import queue
+import json
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -37,6 +42,14 @@ NUM = 5
 SEND_PERIOD_S = 0.10          # while dragging: at most 10 commands per second
 HOLD_SYNC_S = 1.5             # after you touch a slider, the board does not overwrite it
 PLOT_SECONDS = 15.0
+
+# Isaac Sim link (isaac-sim/real_link.py)
+SIM_HOST = "127.0.0.1"
+SIM_IN_PORT = 5555            # sim joint targets arrive here
+SIM_OUT_PORT = 5556           # real joint angles go there
+SIM_CMD_PERIOD_S = 0.10       # at most 10 goal commands per second per joint
+SIM_DEADBAND_DEG = 0.3        # smaller changes are not sent
+SIM_STALE_S = 0.5             # no sim data for this long = stop following (motors hold)
 
 # name, firmware word for "i" command, label, unit, resolution, fallback min/max
 PARAMS = [
@@ -120,6 +133,67 @@ class Link:
                     self.q.put(("line", line))
 
 
+class SimLink:
+    """UDP link with isaac-sim/real_link.py. Pure logic, no Tk, so it can be tested."""
+
+    def __init__(self, host=SIM_HOST, in_port=SIM_IN_PORT, out_port=SIM_OUT_PORT):
+        self.out = (host, out_port)
+        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.rx.bind((host, in_port))
+        self.rx.setblocking(False)
+        self.tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.q = {}              # joint -> sim target in real degrees
+        self.t = 0.0             # time of the last sim packet
+        self.sent = {}           # joint -> (deg, time) of the last goal sent
+
+    def receive(self, now):
+        while True:
+            try:
+                data, _ = self.rx.recvfrom(4096)
+            except (BlockingIOError, OSError):
+                return
+            try:
+                msg = json.loads(data.decode())
+                q = {int(k): float(v) for k, v in msg.get("q", {}).items()}
+            except (ValueError, AttributeError, TypeError):
+                continue
+            self.q.update(q)
+            self.t = now
+
+    def fresh(self, now):
+        return now - self.t < SIM_STALE_S
+
+    def commands(self, joints, now):
+        """Goal commands ("a4 12.5\r") for enabled joints whose sim target moved."""
+        out = []
+        if not self.fresh(now):
+            return out
+        for j, deg in sorted(self.q.items()):
+            js = joints.get(j)
+            if js is None or js["st"] != "EN":
+                self.sent.pop(j, None)
+                continue
+            deg = max(js["lo"], min(js["hi"], deg))       # firmware limits: no "clamped" spam
+            last = self.sent.get(j)
+            if last and (abs(deg - last[0]) < SIM_DEADBAND_DEG or now - last[1] < SIM_CMD_PERIOD_S):
+                continue
+            self.sent[j] = (deg, now)
+            out.append(f"a{j} {deg:.1f}\r")
+        return out
+
+    def send_real(self, joints):
+        msg = {"real": {str(j): {"p": js["p"], "st": js["st"]} for j, js in joints.items()}}
+        try:
+            self.tx.sendto(json.dumps(msg).encode(), self.out)
+        except OSError:
+            pass
+
+    def close(self):
+        self.rx.close()
+        self.tx.close()
+
+
 class Tuner(tk.Tk):
     def __init__(self, port):
         super().__init__()
@@ -139,6 +213,12 @@ class Tuner(tk.Tk):
         self.hist = deque()                 # (t, pos, goal) of the selected joint
         self.waiting_table_for_save = False
         self.dragging = None                # slider the mouse is holding (only that one sends)
+        self.sim_follow = tk.BooleanVar(value=False)
+        try:
+            self.sim = SimLink()
+        except OSError as e:                # port busy: a second tuner is running
+            self.sim = None
+            print(f"[tuner] Isaac Sim link off: {e}")
         self._build()
         self.bind_all("<Escape>", lambda e: self.stop())
         self.bind_all("<space>", self._space)
@@ -172,6 +252,10 @@ class Tuner(tk.Tk):
         tk.Button(row, text="Enable (e)", bg="#2e7d32", fg="white", command=self.enable).pack(side="left", padx=2)
         tk.Button(row, text="All to 0° (0)", command=lambda: self.key("0")).pack(side="left", padx=2)
         tk.Button(row, text="Scan IDs (s)", command=lambda: self.key("s")).pack(side="left", padx=2)
+        tk.Checkbutton(row, text="Follow Isaac Sim", variable=self.sim_follow,
+                       command=self.toggle_follow).pack(side="left", padx=(16, 2))
+        self.lbl_sim = tk.Label(row, text="sim: -", fg="#666")
+        self.lbl_sim.pack(side="left")
 
         self.lbl_state = tk.Label(self, text="", font=("Mono", 12), anchor="w", padx=8)
         self.lbl_state.pack(fill="x", pady=(6, 0))
@@ -263,7 +347,37 @@ class Tuner(tk.Tk):
     # ------------------------------------------------------------------ actions
     def stop(self):
         self.link.send("x")
+        if self.sim_follow.get():
+            self.sim_follow.set(False)
+            self.write_log("[tuner] Follow Isaac Sim turned off")
         self.write_log("[tuner] STOP sent")
+
+    def toggle_follow(self):
+        if self.sim is None:
+            self.sim_follow.set(False)
+            self.write_log("[tuner] Isaac Sim link not available (UDP port busy)")
+            return
+        if self.sim_follow.get():
+            self.sim.sent.clear()
+            self.write_log("[tuner] following Isaac Sim - enabled joints move to the sim angles "
+                           "at their VEL/ACC (STOP = Esc)")
+        else:
+            self.write_log("[tuner] stopped following Isaac Sim (motors hold)")
+
+    def sim_tick(self):
+        if self.sim is None:
+            return
+        now = time.time()
+        self.sim.receive(now)
+        self.sim.send_real(self.joint)
+        fresh = self.sim.fresh(now)
+        if self.sim_follow.get() and self.link.ser:
+            for c in self.sim.commands(self.joint, now):
+                self.link.send(c)
+        txt = "sim: connected" if fresh else "sim: no data"
+        if self.sim_follow.get():
+            txt += " - FOLLOWING" if fresh else " - waiting (motors hold)"
+        self.lbl_sim.config(text=txt, fg="#080" if fresh else "#666")
 
     def enable(self):
         self.key("e")
@@ -363,6 +477,7 @@ class Tuner(tk.Tk):
                 self.disconnect()
                 break
             self.handle(line)
+        self.sim_tick()
         self.redraw()
         self.after(40, self.poll)
 
@@ -551,6 +666,8 @@ class Tuner(tk.Tk):
         self.link.send("x")
         time.sleep(0.05)
         self.link.close()
+        if self.sim:
+            self.sim.close()
         self.destroy()
 
 

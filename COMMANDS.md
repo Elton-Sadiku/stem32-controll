@@ -43,6 +43,54 @@ pip install pyserial
 
 A joint will not enable if it is `connected=false` in `MOTORS[]`, has never been zeroed, or is outside its limits.
 
+## Isaac Sim ↔ real robot (Meshari right arm)
+
+`isaac-sim/real_link.py` runs inside Isaac Sim and talks to the tuner over UDP on this computer
+(sim → tuner port 5555, tuner → sim port 5556). The tuner keeps the serial port and the STOP button.
+
+```
+Isaac Sim (real_link.py)  --UDP-->  tuner.py  --serial-->  Nucleo  --CAN-->  motors
+                          <--UDP--
+```
+
+| Real motor | Sim joint (Meshari2arm_O6.usd) |
+|---|---|
+| J1 RS03 | `Right_Blade` |
+| J2 RS03 | `Right_Shoulder` |
+| J3 RS02 | `Right_Biceps` |
+| J4 RS00 | `Right_Elbow` |
+| J5 RS00 | `Right_Forearm` |
+
+**Start**
+
+1. Start the tuner and connect: `python3 tools/tuner.py`
+2. Start Isaac Sim with the scene and the link:
+   ```bash
+   ~/isaacsim/isaac-sim.sh --exec "/home/elton/Desktop/MOtors/motors5_move_isaac/isaac-sim/real_link.py /home/elton/Desktop/Mesharimovmentarm/Meshari2arm_O6.usd"
+   ```
+   (Or, with the scene already open: Window → Script Editor → open `real_link.py` → Run.)
+3. The **"Meshari <-> Real"** window opens in Isaac. It shows the sim and real angle of each joint.
+   The line "tuner: connected" means the link works.
+
+**Modes** (buttons in the Isaac window)
+
+| Mode | What happens |
+|---|---|
+| **Off** | nothing moves, only the angles are shown |
+| **Sim -> Real** | the sim arm's joint targets go to the real motors. In the tuner: **Enable** the joints and tick **Follow Isaac Sim** |
+| **Real -> Sim** | the sim arm follows the real motors (digital twin). Press **Play** in Isaac. Untick Follow in the tuner |
+
+**Safety**
+- Only joints that are **enabled** in the tuner move, and every goal is kept inside the joint's limits (±90°).
+- The real motors move at their own VEL / ACC (tuner sliders), even if the sim jumps. Start with the **Smooth preset**.
+- If Isaac stops sending (closed, paused script), the tuner stops following and the motors hold where they are.
+- **STOP** (Esc / Space in the tuner) de-energises everything and also unticks Follow.
+
+**If a joint turns the wrong way or has an offset**, change `SIGN` / `OFFSET` at the top of `isaac-sim/real_link.py`
+(`sim_deg = SIGN * real_deg + OFFSET`), then run the script again.
+
+Test without Isaac or the board: `python3 tools/test_sim_link.py`
+
 ## Stop (safety)
 
 | Key | What it does |
